@@ -1,0 +1,8 @@
+# never commit real credentials or issued material
+.edgerc
+*.edgerc
+ccm-work/
+*.pem
+*.csr
+*.key
+.secrets/

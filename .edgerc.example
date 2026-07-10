@@ -1,0 +1,12 @@
+; Copy to ~/.edgerc and fill in with an Akamai API client that has
+; read/write on Cloud Certificate Manager (CCM) — and Property Manager (PAPI)
+; if you also bind via the API. Create one in Control Center:
+;   Identity & Access -> API clients.
+;
+; Keep this file out of version control (see .gitignore).
+
+[default]
+host = akab-xxxxxxxxxxxxxxxx.luna.akamaiapis.net
+client_token = akab-xxxxxxxxxxxxxxxx
+client_secret = xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+access_token = akab-xxxxxxxxxxxxxxxx
