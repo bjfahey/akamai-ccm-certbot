@@ -67,22 +67,32 @@ chmod +x ccm-certbot.sh
 CCM holds the certificate; **Property Manager binds it to live traffic.** In
 Control Center → Property Manager, set the hostname's certificate to this CCM
 cert (`certProvisioningType: CCM`), then activate the property version in
-staging → production. This is a one-time step per hostname.
+staging → production. You re-do this whenever the certificate ID changes — which
+today includes every renewal (see [Renew](#renew)).
 
 ## Renew
 
-Renewal re-signs and re-uploads against the **same** `certificateId`, so the
-binding keeps working with no further changes:
+A CCM certificate ID is bound to a single signed certificate — you can't
+re-upload a renewed cert onto an existing certificate ID. So **renewal today is
+a new enrollment (new `certificateId`)**, which you then **re-bind** to your
+hostname in Property Manager. The `renew` subcommand creates the new enrollment,
+signs it, and uploads it — then reminds you to re-bind:
 
 ```bash
-./ccm-certbot.sh renew <certificateId>
+./ccm-certbot.sh renew "app.example.com" "app.example.com,www.app.example.com"
+#   -> prints the NEW certificateId, then: re-bind it in Property Manager
 ```
 
 Schedule it before expiry (e.g. every 60 days for a 90-day cert) with cron:
 
 ```cron
-0 3 1 */2 *  cd /path/to/ccm-certbot && ./ccm-certbot.sh renew ENR-123456 >> renew.log 2>&1
+0 3 1 */2 *  cd /path/to/akamai-ccm-certbot && ./ccm-certbot.sh renew "app.example.com" "app.example.com" >> renew.log 2>&1
 ```
+
+> **Coming later in 2026:** Akamai is introducing **certificate lineage** and the
+> ability to **upload a renewed certificate onto an existing certificate ID**.
+> Once that lands, renewals keep the same certificate ID and the Property Manager
+> binding stays valid — **no re-bind required**.
 
 ## Notes
 

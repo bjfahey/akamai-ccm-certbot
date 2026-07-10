@@ -17,7 +17,12 @@
 #   ./ccm-certbot.sh sign     <certificateId>
 #   ./ccm-certbot.sh upload   <certificateId>
 #   ./ccm-certbot.sh status   <certificateId>
-#   ./ccm-certbot.sh renew    <certificateId>     # sign + upload in one go
+#   ./ccm-certbot.sh renew    "app.example.com" "app.example.com,www.app.example.com"
+#
+# NOTE on renewal: CCM binds one certificate ID to one signed certificate, so a
+# renewal today is a NEW enrollment (new certificateId) that must be re-bound in
+# Property Manager. Renew-in-place onto an existing certificate ID — via
+# certificate lineage — is on the Akamai roadmap for later in 2026.
 #
 # Configure the environment block below (or export the vars before running).
 
@@ -125,7 +130,21 @@ cmd_status() {
            issuer:.signedCertificateIssuer}'
 }
 
-cmd_renew() { cmd_sign "$1"; cmd_upload "$1"; }
+cmd_renew() {
+  # Renewal today = a NEW CCM enrollment (new certificateId). CCM cannot
+  # re-upload a renewed cert onto an existing id yet (see the note up top).
+  local cn="${1:?usage: renew <commonName> [san1,san2,...]}"
+  local sans_csv="${2:-$cn}"
+  echo "Renewal creates a NEW CCM enrollment (new certificateId)." >&2
+  local id
+  id=$(cmd_create "$cn" "$sans_csv" | sed -n 's/^certificateId: //p')
+  test -n "$id" || { echo "could not obtain new certificateId" >&2; exit 1; }
+  cmd_sign "$id"
+  cmd_upload "$id"
+  echo "" >&2
+  echo "Renewed as NEW certificateId: ${id}" >&2
+  echo "ACTION REQUIRED: re-bind ${id} to your hostname in Property Manager and re-activate." >&2
+}
 
 case "${1:-}" in
   create) shift; cmd_create "$@" ;;
