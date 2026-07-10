@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# ccm-certbot.sh — Bring your own ACME (Let's Encrypt / ZeroSSL) certificate
-# to Akamai Cloud Certificate Manager (CCM), using certbot for the ACME order.
+# ccm-certbot.sh — Bring your own ACME certificate (Let's Encrypt, ZeroSSL, or
+# DigiCert) to Akamai Cloud Certificate Manager (CCM), using certbot for the
+# ACME order. Pick the CA with the CA env var (see the CA / ACME block below).
 #
 # The private key is generated and held by Akamai. certbot signs Akamai's CSR
 # (via --csr), so the key never leaves Akamai. You upload back only the signed
@@ -43,8 +44,19 @@ set -euo pipefail
 #   e.g. CERTBOT_DNS_ARGS="--dns-route53"
 #        CERTBOT_DNS_ARGS="--dns-cloudflare --dns-cloudflare-credentials ~/.secrets/cf.ini"
 : "${CERTBOT_DNS_ARGS:=--manual --preferred-challenges dns}"
-# Extra certbot flags, e.g. EAB for ZeroSSL / a custom ACME server:
-#   CERTBOT_EXTRA="--server https://acme.zerossl.com/v2/DV90 --eab-kid <kid> --eab-hmac-key <key>"
+
+# CA / ACME provider. Let's Encrypt needs no account binding; ZeroSSL and
+# DigiCert require External Account Binding (EAB) credentials issued by your CA
+# account portal.
+: "${CA:=letsencrypt}"        # letsencrypt | zerossl | digicert | custom
+: "${EAB_KID:=}"              # EAB key id      (required: zerossl, digicert)
+: "${EAB_HMAC_KEY:=}"         # EAB HMAC key    (required: zerossl, digicert)
+: "${ACME_EMAIL:=}"           # contact email for ACME registration (recommended)
+# ACME directory URL. Defaulted for letsencrypt/zerossl; REQUIRED for digicert
+# (copy it from DigiCert CertCentral -> Automation) and for custom.
+: "${CA_ACME_URL:=}"
+
+# Advanced: extra certbot flags appended verbatim to every order.
 : "${CERTBOT_EXTRA:=}"
 
 WORKDIR="${WORKDIR:-./ccm-work}"
@@ -60,6 +72,29 @@ api() {
 }
 
 qs() { echo "?contractId=${CONTRACT_ID}&groupId=${GROUP_ID}"; }
+
+# Resolve CA -> certbot ACME flags (--server, EAB, contact email).
+ca_flags() {
+  local url="$CA_ACME_URL" needs_eab=0
+  case "$CA" in
+    letsencrypt) : "${url:=https://acme-v02.api.letsencrypt.org/directory}" ;;
+    zerossl)     : "${url:=https://acme.zerossl.com/v2/DV90}"; needs_eab=1 ;;
+    digicert)    needs_eab=1
+                 test -n "$url" || { echo "CA=digicert: set CA_ACME_URL to your CertCentral ACME directory URL" >&2; exit 1; } ;;
+    custom)      test -n "$url" || { echo "CA=custom: set CA_ACME_URL" >&2; exit 1; } ;;
+    *) echo "unknown CA '$CA' (letsencrypt|zerossl|digicert|custom)" >&2; exit 1 ;;
+  esac
+  local flags="--server $url"
+  if [ "$needs_eab" = 1 ]; then
+    test -n "$EAB_KID" && test -n "$EAB_HMAC_KEY" \
+      || { echo "CA=$CA requires EAB_KID and EAB_HMAC_KEY" >&2; exit 1; }
+  fi
+  [ -n "$EAB_KID" ]      && flags="$flags --eab-kid $EAB_KID"           || true
+  [ -n "$EAB_HMAC_KEY" ] && flags="$flags --eab-hmac-key $EAB_HMAC_KEY" || true
+  if test -n "$ACME_EMAIL"; then flags="$flags -m $ACME_EMAIL"
+  else flags="$flags --register-unsafely-without-email"; fi
+  echo "$flags"
+}
 
 cmd_create() {
   local cn="${1:?usage: create <commonName> [san1,san2,...]}"
@@ -93,11 +128,12 @@ fetch_csr() {
 cmd_sign() {
   local id="${1:?usage: sign <certificateId>}"
   fetch_csr "$id"
-  echo "Running certbot (DNS-01) against Akamai's CSR ..." >&2
+  local ca_args; ca_args="$(ca_flags)"
+  echo "Running certbot (DNS-01, CA=${CA}) against Akamai's CSR ..." >&2
   # shellcheck disable=SC2086
   certbot certonly --non-interactive --agree-tos \
     --csr "${WORKDIR}/${id}.csr" \
-    ${CERTBOT_DNS_ARGS} ${CERTBOT_EXTRA} \
+    ${CERTBOT_DNS_ARGS} ${ca_args} ${CERTBOT_EXTRA} \
     --cert-path      "${WORKDIR}/${id}.signed.pem" \
     --chain-path     "${WORKDIR}/${id}.chain.pem" \
     --fullchain-path "${WORKDIR}/${id}.fullchain.pem"

@@ -39,9 +39,37 @@ export GROUP_ID="grp_12345"
 
 # match your DNS provider:
 export CERTBOT_DNS_ARGS="--dns-route53"
-# ZeroSSL / custom ACME CA with External Account Binding:
-# export CERTBOT_EXTRA="--server https://acme.zerossl.com/v2/DV90 --eab-kid <kid> --eab-hmac-key <key>"
 ```
+
+### Choose a CA
+
+Set `CA` to the certificate authority you want. **Let's Encrypt** works with no
+account setup; **ZeroSSL** and **DigiCert** require External Account Binding
+(EAB) credentials from your CA account portal.
+
+```bash
+# Let's Encrypt (default) — no account binding
+export CA="letsencrypt"
+export ACME_EMAIL="you@example.com"        # recommended
+
+# ZeroSSL — get EAB credentials from your ZeroSSL dashboard
+export CA="zerossl"
+export EAB_KID="..." EAB_HMAC_KEY="..."
+export ACME_EMAIL="you@example.com"
+
+# DigiCert (CertCentral ACME) — EAB + your account-specific ACME URL
+export CA="digicert"
+export CA_ACME_URL="https://<your-certcentral-acme-directory-url>"
+export EAB_KID="..." EAB_HMAC_KEY="..."
+export ACME_EMAIL="you@example.com"
+```
+
+| CA | `CA` value | EAB required | ACME directory URL |
+|---|---|---|---|
+| Let's Encrypt | `letsencrypt` | no | built in |
+| ZeroSSL | `zerossl` | **yes** | built in (`…/v2/DV90`) |
+| DigiCert | `digicert` | **yes** | **set `CA_ACME_URL`** (from CertCentral) |
+| Any other ACME CA | `custom` | if your CA needs it | set `CA_ACME_URL` |
 
 ## Use
 
