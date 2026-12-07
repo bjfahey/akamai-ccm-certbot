@@ -96,36 +96,54 @@ CCM holds the certificate; **Property Manager binds it to live traffic.** In
 Control Center → Property Manager, set the hostname's certificate to this CCM
 cert (`certProvisioningType: CCM`), then activate the property version in
 staging → production. You re-do this whenever the certificate ID changes — which
-today includes every renewal (see [Renew](#renew)).
+includes every legacy-mode renewal (lineage mode avoids this — see [Renew](#renew)).
 
 ## Renew
 
-A CCM certificate ID is bound to a single signed certificate — you can't
-re-upload a renewed cert onto an existing certificate ID. So **renewal today is
-a new enrollment (new `certificateId`)**, which you then **re-bind** to your
-hostname in Property Manager. The `renew` subcommand creates the new enrollment,
-signs it, and uploads it — then reminds you to re-bind:
+### Lineage mode (recommended): renew in place, no re-bind
+
+With CCM **certificate lineage** (v2 API), a lineage is a stable certificate
+identity and each renewal adds a new **generation** to it. Property Manager binds
+to the lineage, so **the binding stays valid across renewals**. Akamai reuses the
+stored key and SANs; certbot signs the new generation's CSR.
+
+```bash
+# one-time: create the lineage (prints lineageId + generationId)
+./ccm-certbot.sh lineage-create "app.example.com" "app.example.com,www.app.example.com"
+./ccm-certbot.sh lineage-sign   <lineageId> <generationId>
+./ccm-certbot.sh lineage-upload <lineageId> <generationId>
+./ccm-certbot.sh lineage-deploy <lineageId> <generationId>   # STAGING,PRODUCTION
+
+# every renewal: new generation -> sign -> upload -> deploy
+./ccm-certbot.sh lineage-renew  <lineageId>
+
+# inspect a lineage or one generation
+./ccm-certbot.sh lineage-status <lineageId> [generationId]
+```
+
+`DEPLOY_NETWORKS` (default `STAGING,PRODUCTION`) sets where generations are
+promoted; set `AUTO_DEPLOY=0` to have `lineage-renew` stop after upload.
+On `lineage-create`, bind the lineage to your hostname in Property Manager once.
+
+```cron
+0 3 1 */2 *  cd /path/to/akamai-ccm-certbot && ./ccm-certbot.sh lineage-renew <lineageId> >> renew.log 2>&1
+```
+
+### Legacy mode: new enrollment per renewal
+
+The original `create` / `sign` / `upload` / `renew` commands use the v1
+certificate API, where a certificate ID is bound to a single signed certificate.
+`renew` there creates a **new enrollment (new `certificateId`)** that you must
+**re-bind** in Property Manager.
 
 ```bash
 ./ccm-certbot.sh renew "app.example.com" "app.example.com,www.app.example.com"
-#   -> prints the NEW certificateId, then: re-bind it in Property Manager
 ```
-
-Schedule it before expiry (e.g. every 60 days for a 90-day cert) with cron:
-
-```cron
-0 3 1 */2 *  cd /path/to/akamai-ccm-certbot && ./ccm-certbot.sh renew "app.example.com" "app.example.com" >> renew.log 2>&1
-```
-
-> **Coming later in 2026:** Akamai is introducing **certificate lineage** and the
-> ability to **upload a renewed certificate onto an existing certificate ID**.
-> Once that lands, renewals keep the same certificate ID and the Property Manager
-> binding stays valid — **no re-bind required**.
 
 ## Notes
 
 - Every CCM call is EdgeGrid-signed and requires **both** `contractId` and
-  `groupId`. The signed-cert upload uses `application/json-patch+json`.
+  `groupId`. Legacy signed-cert upload uses `application/json-patch+json`; lineage uploads use plain `application/json`.
 - No secrets are stored in this repo — `.edgerc`, `ccm-work/`, and any `*.pem`
   are git-ignored. Keep it that way.
 - Example only, provided as-is. Test in a non-production contract/group first.

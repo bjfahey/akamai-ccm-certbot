@@ -20,10 +20,18 @@
 #   ./ccm-certbot.sh status   <certificateId>
 #   ./ccm-certbot.sh renew    "app.example.com" "app.example.com,www.app.example.com"
 #
-# NOTE on renewal: CCM binds one certificate ID to one signed certificate, so a
-# renewal today is a NEW enrollment (new certificateId) that must be re-bound in
-# Property Manager. Renew-in-place onto an existing certificate ID — via
-# certificate lineage — is on the Akamai roadmap for later in 2026.
+# Lineage mode (CCM v2) — renew in place, no Property Manager re-bind:
+#   ./ccm-certbot.sh lineage-create "app.example.com" "app.example.com,www.app.example.com"
+#   ./ccm-certbot.sh lineage-sign   <lineageId> <generationId>
+#   ./ccm-certbot.sh lineage-upload <lineageId> <generationId>
+#   ./ccm-certbot.sh lineage-deploy <lineageId> <generationId> [STAGING,PRODUCTION]
+#   ./ccm-certbot.sh lineage-status <lineageId> [generationId]
+#   ./ccm-certbot.sh lineage-renew  <lineageId>   # new generation: sign, upload, deploy
+#
+# NOTE on renewal: the legacy (v1) commands bind one certificate ID to one signed
+# certificate, so `renew` creates a NEW enrollment (new certificateId) that must be
+# re-bound in Property Manager. With certificate lineage (CCM v2), `lineage-renew`
+# adds a new generation to the SAME lineage, so the binding stays valid.
 #
 # Configure the environment block below (or export the vars before running).
 
@@ -58,6 +66,11 @@ set -euo pipefail
 
 # Advanced: extra certbot flags appended verbatim to every order.
 : "${CERTBOT_EXTRA:=}"
+
+# Lineage mode: networks a new generation is promoted to after upload.
+: "${DEPLOY_NETWORKS:=STAGING,PRODUCTION}"
+# lineage-renew: 1 = promote the new generation automatically, 0 = stop after upload.
+: "${AUTO_DEPLOY:=1}"
 
 WORKDIR="${WORKDIR:-./ccm-work}"
 # ---------------------------------------------------------------------------
@@ -182,11 +195,124 @@ cmd_renew() {
   echo "ACTION REQUIRED: re-bind ${id} to your hostname in Property Manager and re-activate." >&2
 }
 
+# ---- lineage mode (CCM v2) --------------------------------------------------
+# A lineage is a stable certificate identity; each renewal adds a new
+# "generation". Property Manager binds to the lineage, so renewals need no re-bind.
+
+lqs() { echo "?contractId=${CONTRACT_ID}&groupId=${GROUP_ID}"; }
+
+# Fetch a generation and write the CSR for the key type we want to sign.
+fetch_gen_csr() {
+  local lid="$1" gid="$2" gen
+  mkdir -p "${WORKDIR}"
+  gen=$(api GET "/ccm/v2/lineages/${lid}/generations/${gid}$(lqs)")
+  printf '%s' "$gen" | jq -r --arg kt "$KEY_TYPE" \
+    '(.algorithms | map(select((.keyType|ascii_upcase) == $kt)) | .[0] // .algorithms[0]).csrPem' \
+    > "${WORKDIR}/${lid}-${gid}.csr"
+  test -s "${WORKDIR}/${lid}-${gid}.csr" && grep -q 'BEGIN' "${WORKDIR}/${lid}-${gid}.csr" \
+    || { echo "no CSR returned for lineage ${lid} generation ${gid}" >&2; exit 1; }
+}
+
+cmd_lineage_create() {
+  local cn="${1:?usage: lineage-create <commonName> [san1,san2,...]}"
+  local sans_csv="${2:-$cn}" sans_json body ksize="$KEY_SIZE"
+  [ "$KEY_TYPE" = "ECDSA" ] && [ "$KEY_SIZE" = "2048" ] && ksize="P-256"
+  sans_json=$(printf '%s' "$sans_csv" | jq -Rc 'split(",")')
+  body=$(jq -nc --arg cn "$cn" --argjson sans "$sans_json" \
+      --arg kt "$KEY_TYPE" --arg ks "$ksize" --arg net "$SECURE_NETWORK" \
+      --arg cid "$CONTRACT_ID" --arg gid "${GROUP_ID#grp_}" \
+      '{lineageName:($cn + "-certbot"), contractId:$cid, groupId:($gid|tonumber),
+        sans:$sans, subject:{commonName:$cn}, secureNetwork:$net,
+        keySpecs:[{keyType:$kt, keySize:$ks}]}')
+  echo "Creating lineage for ${cn} ..." >&2
+  local resp lid gid
+  resp=$(api POST "/ccm/v2/lineages$(lqs)" Content-Type:application/json --raw "$body")
+  lid=$(printf '%s' "$resp" | jq -r '.lineageId // .id')
+  gid=$(printf '%s' "$resp" | jq -r '.head.headGenerationId // .head.generationId')
+  echo "lineageId: ${lid}"
+  echo "generationId: ${gid}"
+  echo "Next: ./ccm-certbot.sh lineage-sign ${lid} ${gid}" >&2
+}
+
+cmd_lineage_sign() {
+  local lid="${1:?usage: lineage-sign <lineageId> <generationId>}" gid="${2:?generationId required}"
+  fetch_gen_csr "$lid" "$gid"
+  local ca_args base="${WORKDIR}/${lid}-${gid}"
+  ca_args="$(ca_flags)"
+  echo "Running certbot (DNS-01, CA=${CA}) against Akamai's CSR ..." >&2
+  # shellcheck disable=SC2086
+  certbot certonly --non-interactive --agree-tos \
+    --csr "${base}.csr" \
+    ${CERTBOT_DNS_ARGS} ${ca_args} ${CERTBOT_EXTRA} \
+    --cert-path      "${base}.signed.pem" \
+    --chain-path     "${base}.chain.pem" \
+    --fullchain-path "${base}.fullchain.pem"
+  echo "Signed. Next: ./ccm-certbot.sh lineage-upload ${lid} ${gid}" >&2
+}
+
+cmd_lineage_upload() {
+  local lid="${1:?usage: lineage-upload <lineageId> <generationId>}" gid="${2:?generationId required}"
+  local base="${WORKDIR}/${lid}-${gid}"
+  test -s "${base}.signed.pem" || { echo "missing ${base}.signed.pem; run 'lineage-sign' first" >&2; exit 1; }
+  # Populate only the algorithm slot matching the signed cert's key type.
+  local kt
+  kt=$(openssl x509 -in "${base}.signed.pem" -noout -text | grep -q 'id-ecPublicKey' && echo ECDSA || echo RSA)
+  local body
+  body=$(jq -n --arg kt "$kt" --rawfile leaf "${base}.signed.pem" --rawfile chain "${base}.chain.pem" \
+    '{algorithms: {($kt): {signedCertificatePem:$leaf, trustChainPem:$chain}}}')
+  echo "Uploading signed ${kt} cert + chain to lineage ${lid} generation ${gid} ..." >&2
+  api PATCH "/ccm/v2/lineages/${lid}/generations/${gid}$(lqs)&acknowledgeWarnings=true" \
+      Content-Type:application/json --raw "$body" >/dev/null
+  echo "Uploaded." >&2
+  cmd_lineage_status "$lid" "$gid"
+}
+
+cmd_lineage_deploy() {
+  local lid="${1:?usage: lineage-deploy <lineageId> <generationId> [networks]}" gid="${2:?generationId required}"
+  local nets_json body
+  nets_json=$(printf '%s' "${3:-$DEPLOY_NETWORKS}" | jq -Rc 'split(",")')
+  body=$(jq -nc --argjson g "$gid" --argjson n "$nets_json" \
+    '{generationId:$g, networks:$n, operationType:"PROMOTE"}')
+  echo "Promoting generation ${gid} to ${nets_json} ..." >&2
+  api POST "/ccm/v2/lineages/${lid}/activations$(lqs)" \
+      Content-Type:application/json --raw "$body" | jq .
+}
+
+cmd_lineage_status() {
+  local lid="${1:?usage: lineage-status <lineageId> [generationId]}" gid="${2:-}"
+  if [ -n "$gid" ]; then
+    api GET "/ccm/v2/lineages/${lid}/generations/${gid}$(lqs)" | jq .
+  else
+    api GET "/ccm/v2/lineages/${lid}$(lqs)" | jq .
+  fi
+}
+
+cmd_lineage_renew() {
+  # Renew in place: new generation on the same lineage; Akamai reuses the stored
+  # key and SANs. No new certificateId, so no Property Manager re-bind.
+  local lid="${1:?usage: lineage-renew <lineageId>}" resp gid
+  echo "Adding a new generation to lineage ${lid} ..." >&2
+  resp=$(api POST "/ccm/v2/lineages/${lid}/generations$(lqs)" Content-Type:application/json --raw '{}')
+  gid=$(printf '%s' "$resp" | jq -r '.head.headGenerationId // .head.generationId // .generationId')
+  test -n "$gid" && [ "$gid" != "null" ] || { echo "could not obtain new generationId" >&2; exit 1; }
+  cmd_lineage_sign "$lid" "$gid"
+  cmd_lineage_upload "$lid" "$gid"
+  if [ "$AUTO_DEPLOY" = 1 ]; then cmd_lineage_deploy "$lid" "$gid"
+  else echo "Not deployed (AUTO_DEPLOY=0). Run: ./ccm-certbot.sh lineage-deploy ${lid} ${gid}" >&2; fi
+  echo "Renewed lineage ${lid} as generation ${gid} — same lineage, no re-bind needed." >&2
+}
+
 case "${1:-}" in
   create) shift; cmd_create "$@" ;;
   sign)   shift; cmd_sign   "$@" ;;
   upload) shift; cmd_upload "$@" ;;
   status) shift; cmd_status "$@" ;;
   renew)  shift; cmd_renew  "$@" ;;
+  lineage-create) shift; cmd_lineage_create "$@" ;;
+  lineage-sign)   shift; cmd_lineage_sign   "$@" ;;
+  lineage-upload) shift; cmd_lineage_upload "$@" ;;
+  lineage-deploy) shift; cmd_lineage_deploy "$@" ;;
+  lineage-status) shift; cmd_lineage_status "$@" ;;
+  lineage-renew)  shift; cmd_lineage_renew  "$@" ;;
   *) grep -E '^#( |$)' "$0" | sed -E 's/^# ?//'; exit 1 ;;
 esac
